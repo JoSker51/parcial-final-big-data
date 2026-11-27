@@ -1,0 +1,12 @@
+harness/
+build/
+ref/
+__pycache__/
+*.pyc
+*.aux
+*.log
+*.out
+*.toc
+docs/latex/preview/
+.aws/
+*.pem

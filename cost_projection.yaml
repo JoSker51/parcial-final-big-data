@@ -1,0 +1,13 @@
+assumptions: >-
+  On-demand us-east-1. Backend 24x7. ~2,000 searches/day and ~150 reservations/day (~0.5 MB/day of events).
+  The Kinesis stream exists only while testing or demonstrating: ~80 h/month (created and deleted by script).
+  Landing zone + star ~0.3 GB after a year. Star refreshed every 10 min only when new events landed
+  (~500 refreshes/month x 10 Athena queries x 10 MB minimum) plus ~1,000 analyst queries/month.
+line_items:
+  - {service: "EC2", detail: "t3.small 24x7 (API + consumer + local PostgreSQL): 730 h x 0.0208", monthly_usd: 15.18}
+  - {service: "EBS", detail: "gp3 8 GB root volume", monthly_usd: 0.64}
+  - {service: "VPC public IPv4", detail: "Elastic IP attached to the EC2: 730 h x 0.005", monthly_usd: 3.65}
+  - {service: "Kinesis", detail: "1 provisioned shard, only while testing: 80 h x 0.015 + PUT units (~0.01)", monthly_usd: 1.21}
+  - {service: "S3", detail: "~0.3 GB stored + ~5,000 PUT from the consumer (1 object/min while the stream exists) + star rebuilds", monthly_usd: 0.05}
+  - {service: "Athena", detail: "~5,000 ETL queries + ~1,000 analyst queries, 10 MB billed minimum each: ~60 GB x 5 USD/TB", monthly_usd: 0.30}
+  - {service: "Glue Data Catalog", detail: "9 tables + a few partitions, below the free 1M objects; no crawlers", monthly_usd: 0.0}

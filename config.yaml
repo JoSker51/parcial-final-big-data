@@ -1,0 +1,16 @@
+# Configuración del harness del parcial 3 (sin credenciales: el harness usa ~/.aws como el AWS CLI).
+team_id: "caro-gonzales"
+seed: 190
+
+backend:
+  base_url: "http://100.57.230.108:8000"      # Elastic IP de la EC2 del backend
+
+aws:
+  region: us-east-1
+  kinesis_stream: airline-events
+  raw_events_uri: "s3://airline-p3-922632865072/raw/events/"
+  athena_workgroup: airline-p3                # límite de 1 GB por consulta (R10)
+  athena_database: airline_star
+  athena_output: "s3://airline-p3-922632865072/athena-results/"
+
+cost_projection_file: cost_projection.yaml

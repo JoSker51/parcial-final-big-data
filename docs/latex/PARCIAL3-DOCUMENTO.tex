@@ -1,0 +1,461 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-noshorthands]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.25}
+\setcounter{tocdepth}{2}
+\begin{document}
+\begin{titlepage}
+\centering
+\vspace*{3cm}
+{\Huge\bfseries \textbf{TERCER PARCIAL}\par}\medskip
+{\LARGE Sistema de reservas de aerolínea\par}\medskip
+{\large Eventos con Kinesis, vista en vivo y esquema estrella en Athena\par}\medskip
+{Big Data e Ingeniería de Datos \textperiodcentered{} 2026-2\par}\medskip
+{Integrantes: Luis Alejandro Caro Díaz \textperiodcentered{} José Santiago Gonzales Enriquez\par}\medskip
+{Docente: Camilo Enrique Rodríguez Torres\par}\medskip
+{Seed del equipo: 190 \textperiodcentered{} AWS Academy Learner Lab (cuenta 922632865072), región us-east-1\par}\medskip
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{Resultado del harness} & \textbf{Costo mensual proyectado} & \textbf{Límite R12} \\ \hline
+\endhead
+70 / 70 & US\$ 21,03 & US\$ 50 (mín. entre 1,5 $\times$ 60 y el presupuesto) \\ \hline
+\end{longtable}
+}
+\end{titlepage}
+\tableofcontents
+\newpage
+\section*{1. Resumen}\addcontentsline{toc}{section}{1. Resumen}
+En el segundo parcial el sistema analizaba el histórico por lotes. En este parcial también reacciona a lo que pasa en el momento: cada búsqueda, reserva y cancelación publica un evento en Amazon Kinesis. De ahí salen dos caminos con latencias y estructuras distintas:
+
+\begin{itemize}
+\item \textbf{Camino rápido (segundos): }un consumidor lee el stream y mantiene los eventos de la última hora en PostgreSQL. GET /analytics/live cuenta por event\_ts y refleja un evento nuevo en 1--2 s.
+\item \textbf{Camino analítico (minutos): }el mismo consumidor deja los eventos crudos en S3 (JSON gzip, un objeto por minuto). Un ETL en SQL de Athena (CTAS) deduplica, fecha por event\_ts, resuelve la versión de la ruta vigente ese día y reconstruye un esquema estrella en Parquet registrado en el Glue Data Catalog. Se refresca en micro-lotes cada 10 minutos, y solo si llegaron eventos nuevos, o cuando se llama POST /admin/refresh-star.
+\end{itemize}
+Lo siempre encendido es lo mismo del parcial 2: una EC2 t3.small con la API, PostgreSQL y ahora el consumidor. El stream (un shard aprovisionado) solo existe mientras se prueba: se crea y se borra con un script. Athena y Glue no cobran mientras no se usan.
+
+\section*{2. Arquitectura desplegada}\addcontentsline{toc}{section}{2. Arquitectura desplegada}
+\begin{center}\includegraphics[width=0.95\linewidth,keepaspectratio]{img/figura1.png}\end{center}
+\begin{center}\small \textit{Figura 1. Arquitectura desplegada. Azul: procesos dentro de la EC2. Naranja: servicios administrados de AWS.}\end{center}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{Componente} & \textbf{Recurso real} & \textbf{Función} \\ \hline
+\endhead
+Cómputo & EC2 t3.small (Amazon Linux 2023), Elastic IP 100.57.230.108, perfil LabInstanceProfile & API FastAPI (2 procesos uvicorn), consumidor del stream y PostgreSQL 15, gestionados con systemd \\ \hline
+Base transaccional & PostgreSQL 15 local, solo localhost & flight, reservation; live\_event (vista en vivo); consumer\_checkpoint; etl\_run \\ \hline
+Stream & Kinesis airline-events: PROVISIONED, 1 shard, 24 h, 0 consumidores EFO & Transporte de eventos. Se crea con infra/stream\_create.sh y se borra con infra/stream\_delete.sh \\ \hline
+Landing zone & s3://airline-p3-922632865072/raw/events/ & JSON por líneas, gzip, solo se agrega (append-only) \\ \hline
+Estrella & s3://\dots{}/star/\textless{}tabla\textgreater{}/run=\textless{}id\textgreater{}/ en Parquet Snappy & 5 tablas; fact\_search particionada por mes \\ \hline
+Catálogo & Glue Data Catalog, base airline\_star & Tablas de la estrella, landing (raw\_events) y referencia (ref\_*) \\ \hline
+Consulta & Athena, workgroup airline-p3 & Límite de 1.000.000.000 bytes por consulta (R10) \\ \hline
+\end{longtable}
+}
+\section*{3. Decisiones de diseño y su justificación (sección 5)}\addcontentsline{toc}{section}{3. Decisiones de diseño y su justificación (sección 5)}
+Cada decisión cita el requisito que la motiva y los pilares del AWS Well-Architected Framework: Excelencia Operacional (EO), Seguridad (SEG), Fiabilidad (FIA), Eficiencia de Rendimiento (REN), Optimización de Costos (COS) y Sostenibilidad (SOS).
+
+\subsection*{3.1 Qué entra al stream y qué no}\addcontentsline{toc}{subsection}{3.1 Qué entra al stream y qué no}
+Al stream entran tres tipos de evento con el contrato A.1: envoltorio común (event\_id UUID, event\_type, event\_ts del momento en que ocurrió, schema\_version = 1) y los campos propios de cada tipo. No entran el nombre del pasajero ni otros datos personales (SEG): la reserva viaja con reservation\_id, y quien necesite al pasajero lo busca en la base transaccional con permisos. La clave de partición es session\_id para las búsquedas y flight\_id para las reservas. Así, los eventos de una misma sesión o de un mismo vuelo conservan su orden dentro del shard.
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+ & \textbf{search\_performed} & \textbf{reservation\_created / reservation\_cancelled} \\ \hline
+\endhead
+Frecuencia & Muy alta (\textasciitilde{}93 \% del volumen) & Baja (\textasciitilde{}7 \%) \\ \hline
+Qué pasa si se pierde uno & Una búsqueda menos en un conteo de miles: error estadístico despreciable & Un ingreso que no aparece o una cancelación fantasma: el reporte financiero queda mal \\ \hline
+Qué no puede pasar & Que el usuario espere a Kinesis para ver resultados (R2) & Que el evento se pierda o describa una reserva que no existe (R1) \\ \hline
+Política implementada & Cola en memoria, put\_nowait; si la cola se llena o falla 5 veces, se descarta y se cuenta & Se publica después del COMMIT; se reintenta sin límite mientras el proceso viva \\ \hline
+\end{longtable}
+}
+Por qué las búsquedas encajan en Kinesis y las reservas son delicadas. Las búsquedas son un flujo masivo, tolerante a pérdidas y con valor en agregado: Kinesis absorbe ráfagas (1.000 registros/s por shard) y permite varios lectores. Una reserva, en cambio, ya es una transacción de negocio que vive en PostgreSQL. Su evento es una copia, y publicarla en otro sistema crea el problema de la doble escritura: el COMMIT puede funcionar y el PutRecords no, o al revés. Por eso se publica después del COMMIT (nunca hay evento de una reserva que no existe) y con reintentos que reutilizan el mismo event\_id: un reintento puede duplicar y el ETL lo quita, pero no pierde.
+
+En producción: outbox transaccional. El riesgo que queda es que el proceso muera con eventos de reserva en memoria. La solución es un outbox: en la MISMA transacción que inserta la reserva se inserta una fila en una tabla outbox(event\_id, payload, published\_at). Un publicador lee las filas pendientes, las envía con PutRecords y marca published\_at. Si cae a mitad de camino, al volver reenvía las que siguen pendientes: entrega al menos una vez, con el mismo event\_id. Otra opción es CDC sobre el WAL de PostgreSQL (Debezium o DMS). Pilares: FIA (no se pierde un ingreso) y REN (el usuario no espera a Kinesis).
+
+\subsection*{3.2 Dos caminos: por qué la vista en vivo no usa Athena y la estrella no se actualiza por evento}\addcontentsline{toc}{subsection}{3.2 Dos caminos: por qué la vista en vivo no usa Athena y la estrella no se actualiza por evento}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+ & \textbf{Camino rápido (/analytics/live)} & \textbf{Camino analítico (estrella)} \\ \hline
+\endhead
+Pregunta & ¿Cuántos buscan y reservan en los últimos minutos? & Ingresos, conversión y cancelaciones por fecha, ruta y clase \\ \hline
+Latencia exigida & $\leq$ 10 s (R3); medido 0,4 s & Minutos; refresco completo en 22 s (medido por el harness), límite 15 min (R8) \\ \hline
+Fuente & Consumidor del stream $\rightarrow$ live\_event en PostgreSQL & Landing zone S3 $\rightarrow$ CTAS de Athena $\rightarrow$ Parquet \\ \hline
+Ventana & Última hora como máximo, por event\_ts & Todo el histórico \\ \hline
+\end{longtable}
+}
+La vista en vivo no puede leer Athena por tres razones. Cada consulta tarda entre 1 y 3 s solo en arrancar. La estrella tiene minutos de atraso, porque depende de un lote en S3 y de un refresco. Y cada consulta cuesta como mínimo 10 MB facturados: un panel que se refresca cada 5 s serían 17.000 consultas al día, unos US\$ 0,85 diarios para contar unos cientos de eventos. Leer el stream da segundos de latencia y cuesta cero por consulta (R3; REN, COS). El consumidor guarda los eventos recientes con su event\_ts en una tabla pequeña (event\_id como PK, que deduplica las reentregas). El endpoint cuenta WHERE event\_ts \textgreater{} now() - ventana. Por eso un evento viejo reinyectado nunca aparece en la vista, y además el consumidor descarta los que tienen más de una hora.
+
+La estrella se refresca cada pocos minutos y no por evento. Parquet y S3 son inmutables: "actualizar" una fila significa reescribir un archivo. Hacerlo por evento produciría miles de archivos diminutos (el problema de los archivos pequeños: cada consulta abriría miles de objetos y sería más lenta y cara), un registro de partición por evento y una consulta de Athena por evento (10 MB mínimos $\times$ \textasciitilde{}2.150 eventos/día $\approx$ US\$ 3/mes solo en escrituras, contra US\$ 0,30 con micro-lotes). Además, la deduplicación y los eventos tardíos requieren mirar el lote completo: un evento duplicado puede llegar 2.000 posiciones después del original. Con micro-lotes cada 10 minutos, el costo es proporcional a los refrescos y no a los eventos (COS, SOS, REN).
+
+\subsection*{3.3 Landing zone: consumidor propio y no Firehose}\addcontentsline{toc}{subsection}{3.3 Landing zone: consumidor propio y no Firehose}
+Las alternativas eran Amazon Data Firehose (entrega administrada) y un consumidor propio. Se eligió el consumidor propio porque ya hacía falta uno para la vista en vivo, y el mismo proceso cubre los dos caminos con UNA sola lectura del shard.
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{Criterio} & \textbf{Firehose} & \textbf{Consumidor propio (elegido)} \\ \hline
+\endhead
+Lecturas del shard & Firehose lee 1 vez/s, además del lector de la vista en vivo: 2 lectores & 1 lector para los dos caminos. Un shard admite 5 GetRecords/s compartidos: el harness también lee el stream (R1, R2) y con 3 lectores habría throttling \\ \hline
+Latencia hasta S3 & Buffer configurable (60 s típico) & Lote cada 60 s (medido: el replay de 20.000 eventos llega en el primer sondeo de R4) \\ \hline
+Costo & US\$ 0,029/GB con redondeo a 5 KB por registro: \textasciitilde{}65.000 eventos/mes $\approx$ 0,32 GB $\approx$ US\$ 0,01 & US\$ 0: corre en la EC2 que ya existe; \textasciitilde{}1 PUT de S3 por minuto mientras hay stream \\ \hline
+Operación & Administrado, con reintentos incluidos & Código propio ($\approx$150 líneas): checkpoint en PostgreSQL y reinicio con systemd \\ \hline
+Servicios & Un servicio más y un rol de entrega & Ninguno nuevo \\ \hline
+\end{longtable}
+}
+Garantías del consumidor. Entrega al menos una vez: escribe el objeto en S3 y después guarda el checkpoint (último número de secuencia). Si se cae entre las dos operaciones, relee desde el checkpoint y vuelve a escribir el mismo lote con el mismo nombre (shard + primera y última secuencia), así que lo sobrescribe en vez de duplicarlo. Los duplicados que aun así lleguen (por ejemplo, los del productor) los elimina el ETL. Costo de la decisión: si el volumen creciera a varios shards, o si el equipo no quisiera operar código, Firehose sería la opción. Pilares: COS, REN, FIA (checkpoint y reinicio automático), EO (con Firehose sería mejor).
+
+\subsection*{3.4 Diseño del esquema estrella}\addcontentsline{toc}{subsection}{3.4 Diseño del esquema estrella}
+El diseño parte de las preguntas de negocio de la sección 4.3. Para cada una se fijó la medida, la tabla de hechos y las dimensiones que necesita:
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|}
+\hline
+\textbf{ID} & \textbf{Medida} & \textbf{Hecho} & \textbf{Dimensiones y atributos que usa} \\ \hline
+\endhead
+Q1 & SUM(revenue\_cents) & fact\_booking\_event & dim\_date.year, month \textperiodcentered{} dim\_fare\_class.fare\_class \\ \hline
+Q2 & SUM(bookings), SUM(cancellations) $\rightarrow$ tasa & fact\_booking\_event & dim\_route.route \\ \hline
+Q3 & SUM(bookings) & fact\_booking\_event & dim\_date.weekday\_name \\ \hline
+Q4 & SUM(revenue\_cents), top 10 & fact\_booking\_event & dim\_route.route \\ \hline
+Q5 & SUM(revenue\_cents) & fact\_booking\_event & dim\_route.route\_category (versión vigente, SCD2) \textperiodcentered{} dim\_date.month \\ \hline
+Q6 & COUNT(searches) y SUM(bookings) $\rightarrow$ conversión & fact\_search + fact\_booking\_event & dim\_route (conformada) \\ \hline
+Q7 & searches y bookings & fact\_search + fact\_booking\_event & dim\_date.is\_holiday (conformada) \\ \hline
+Q8 & SUM(bookings) & fact\_booking\_event & dim\_date.is\_long\_weekend \\ \hline
+\end{longtable}
+}
+Matriz de bus (pregunta o hecho frente a dimensión):
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|}
+\hline
+ & \textbf{dim\_date} & \textbf{dim\_route (SCD2)} & \textbf{dim\_fare\_class} \\ \hline
+\endhead
+\textbf{fact\_search} & $\bullet$ & $\bullet$ & --- \\ \hline
+\textbf{fact\_booking\_event} & $\bullet$ & $\bullet$ & $\bullet$ \\ \hline
+Q1 & $\bullet$ &  & $\bullet$ \\ \hline
+Q2 &  & $\bullet$ &  \\ \hline
+Q3 & $\bullet$ &  &  \\ \hline
+Q4 &  & $\bullet$ &  \\ \hline
+Q5 & $\bullet$ & $\bullet$ (as-of) &  \\ \hline
+Q6 &  & $\bullet$ (ambos hechos) &  \\ \hline
+Q7 & $\bullet$ (ambos hechos) &  &  \\ \hline
+Q8 & $\bullet$ &  &  \\ \hline
+\end{longtable}
+}
+\begin{center}\includegraphics[width=0.95\linewidth,keepaspectratio]{img/figura2.png}\end{center}
+\begin{center}\small \textit{Figura 2. Esquema estrella con el grano de cada hecho. En cursiva, los atributos añadidos más allá del contrato.}\end{center}
+Grano. fact\_search tiene una fila por evento de búsqueda distinto. fact\_booking\_event tiene una fila por evento de reserva distinto: una creación y su cancelación son dos filas con signos opuestos en revenue\_cents. Ese grano atómico contesta Q1--Q8 sin pre-agregar y permite sumar el ingreso neto con un SUM simple. No se usa una fila por reserva actualizada al cancelarse porque eso exigiría UPDATE sobre Parquet y perdería la fecha de la cancelación, que Q1 necesita: el ingreso se resta en el mes en que se cancela.
+
+Dimensiones conformadas. dim\_date y dim\_route las comparten los dos hechos con las mismas claves y atributos. Eso permite "drill-across": la conversión por ruta (Q6) y la comparación en festivos (Q7) se calculan con los dos hechos agregados por el mismo atributo. dim\_fare\_class solo aplica a reservas: una búsqueda no tiene clase.
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{Atributo añadido} & \textbf{Tabla} & \textbf{Por qué} \\ \hline
+\endhead
+month\_name, year\_month, day\_of\_month & dim\_date & Jerarquía año $\rightarrow$ trimestre $\rightarrow$ mes $\rightarrow$ día para informes; year\_month evita armar el texto en cada consulta \\ \hline
+version & dim\_route & Número de versión SCD2 legible en la sustentación y en auditorías \\ \hline
+Miembro 0 = UNKNOWN & dim\_route, dim\_fare\_class & Una búsqueda a una ruta fuera de la referencia (p. ej. BOG-XYZ) no se pierde ni queda huérfana (R6): apunta al miembro desconocido \\ \hline
+is\_premium & dim\_fare\_class & Permite agrupar clases si se agregan más (PREMIUM\_ECONOMY, etc.) \\ \hline
+event\_ts, travel\_date, days\_to\_travel & fact\_search & Antelación de la búsqueda: atributo de análisis de demanda sin volver a la landing zone \\ \hline
+flight\_id, flight\_date, price\_cents, event\_ts & fact\_booking\_event & Dimensiones degeneradas para trazar un evento hasta la reserva y su vuelo \\ \hline
+\end{longtable}
+}
+dim\_date enriquecida. Se genera en SQL con un día por fila desde 2023-01-01 hasta 2027-12-31 (1.826 filas): weekday con day\_of\_week (1 = lunes), el nombre del día en inglés desde un arreglo fijo (no depende del locale), el trimestre y los festivos con un LEFT JOIN a holidays\_ref.csv. is\_long\_weekend sigue la definición del enunciado: es verdadero para un festivo que cae en lunes o en viernes, y para el sábado y el domingo de ese puente. Un festivo en martes o jueves no forma puente.
+
+\subsection*{3.5 ETL: elección del proceso}\addcontentsline{toc}{subsection}{3.5 ETL: elección del proceso}
+La transformación es: deduplicar por event\_id; asignar la fecha por event\_ts; resolver claves sustitutas y la versión de la ruta vigente ese día; escribir Parquet; registrar particiones. Se compararon cuatro alternativas con el volumen real (\textasciitilde{}2.150 eventos/día, el replay de 20.000 eventos y la reconstrucción completa):
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.166\linewidth}|>{\raggedright\arraybackslash}p{0.166\linewidth}|>{\raggedright\arraybackslash}p{0.166\linewidth}|>{\raggedright\arraybackslash}p{0.166\linewidth}|>{\raggedright\arraybackslash}p{0.166\linewidth}|}
+\hline
+\textbf{Criterio} & \textbf{Athena CTAS (elegido)} & \textbf{Lambda + DuckDB} & \textbf{Glue job (Spark)} & \textbf{EMR (parcial 2)} \\ \hline
+\endhead
+Costo por corrida & \textasciitilde{}10 consultas $\times$ 10 MB mínimos = 100 MB $\rightarrow$ US\$ 0,0005 & 2 GB $\times$ \textasciitilde{}20 s = 40 GB-s $\rightarrow$ US\$ 0,0007 & 2 DPU $\times$ 1 min mínimo $\times$ 0,44 $\rightarrow$ $\geq$ US\$ 0,015 & 2 $\times$ m4.large \textasciitilde{}10 min $\rightarrow$ \textasciitilde{}US\$ 0,04 + 8 h normalizadas \\ \hline
+Costo al mes (\textasciitilde{}500 refrescos) & US\$ 0,25 & US\$ 0,35 & $\geq$ US\$ 7,30 & \textasciitilde{}US\$ 20 (inviable) \\ \hline
+Arranque vs. límite de 15 min & 0 s: Athena siempre está listo. Medido: 19--23 s de punta a punta & 1--5 s en frío & 30--60 s (Glue 4) a varios minutos & \textasciitilde{}7--9 min solo en aprovisionar (medido en el parcial 2): consume medio límite \\ \hline
+Crecimiento de volumen & Escala a TB sin cambios; el costo crece lineal con los bytes leídos & Tope de 10 GB de RAM y 15 min por invocación & Escala horizontal con más DPU & Escala, pero es el más caro \\ \hline
+Operación & Solo SQL, lanzado desde el backend; Glue registra particiones solo & Empaquetar DuckDB como capa, registrar particiones a mano & Script Spark, rol y job & Cluster, bootstrap, auto-terminación \\ \hline
+Idempotencia & Reconstrucción completa en carpeta nueva run=\textless{}id\textgreater{}: re-ejecutar no duplica & Igual si se diseña así & Igual si se diseña así & Igual si se diseña así \\ \hline
+\end{longtable}
+}
+Decisión: Athena CTAS lanzado desde el backend. Es la opción más barata, la única sin tiempo de arranque, y no agrega servicios. Cada refresco: (1) crea si no existen las tablas externas sobre la landing zone y los CSV de referencia; (2) para cada tabla, DROP TABLE y CREATE TABLE AS SELECT en s3://\dots{}/star/\textless{}tabla\textgreater{}/run=\textless{}id\textgreater{}/, primero las dimensiones y después los hechos; (3) borra las carpetas de corridas anteriores. CTAS con partitioned\_by registra él mismo las particiones de fact\_search en Glue, sin MSCK REPAIR. El estado de cada corrida queda en la tabla etl\_run de PostgreSQL, así que cualquier proceso uvicorn responde GET /admin/refresh-status. Las corridas se serializan: una petición explícita mientras otra corre se encola detrás de ella y no reutiliza la corrida anterior, que pudo haber empezado antes de que llegaran los últimos eventos. Pilares: COS, SOS (no hay cómputo encendido esperando), EO (solo SQL versionado), FIA (idempotente).
+
+Cuándo se cambiaría. La reconstrucción completa lee toda la landing zone en cada corrida. Con el volumen actual (\textasciitilde{}0,1 MB/día comprimido) el límite de 1 GB por consulta del workgroup tardaría décadas en alcanzarse. Con 100$\times$ más tráfico, o si el refresco pasara de unos minutos, se haría incremental: particionar raw\_events por fecha de llegada, recalcular solo los meses tocados por los eventos nuevos y reemplazar esas particiones de los hechos con INSERT INTO, deduplicando contra lo ya cargado. Si la transformación necesitara lógica que SQL no expresa bien (sesionización, ML), se pasaría a un Glue job.
+
+\textit{Desventaja declarada: entre el DROP y el fin del CTAS (\textasciitilde{}2 s por tabla) la tabla no existe para quien la consulte. Para un analista basta con reintentar. En producción se apuntarían vistas a la versión nueva, o se usaría una tabla Iceberg con commits atómicos.}
+
+\subsection*{3.6 Dimensión lentamente cambiante (route\_category)}\addcontentsline{toc}{subsection}{3.6 Dimensión lentamente cambiante (route\_category)}
+Por qué tipo 2. La categoría de una ruta (REGIONAL o TRUNK) cambia en el tiempo: en el seed 190, 4 de las 12 rutas cambian el 2025-02-01. Q5 pide el ingreso por la categoría que la ruta tenía el día del evento. En tipo 2 cada versión es una fila con su propia route\_key, valid\_from (inclusivo), valid\_to (exclusivo; la vigente tiene 9999-12-31) e is\_current. valid\_to se calcula con LEAD(effective\_date) sobre el historial.
+
+Qué contestaría mal un tipo 1. El tipo 1 sobrescribe la categoría y solo guarda la actual. Todo el ingreso de enero de una ruta que pasó de REGIONAL a TRUNK en febrero quedaría contado como TRUNK: Q5 movería ingresos entre categorías en los meses anteriores al cambio, y los informes ya publicados cambiarían retroactivamente.
+
+Versión para un evento tardío. La clave no se resuelve con la fecha de llegada ni con is\_current, sino con un as-of join por la fecha del evento: route = \dots{} AND fecha\_evento \textgreater{}= valid\_from AND fecha\_evento \textless{} valid\_to. Un evento del 20 de enero que llega en marzo toma la versión de enero. Como la estrella se reconstruye en cada refresco, un evento tardío entra en la corrida siguiente con su fecha y su versión correctas.
+
+\subsection*{3.7 Eventos sucios: duplicados, tardíos y fuera de orden}\addcontentsline{toc}{subsection}{3.7 Eventos sucios: duplicados, tardíos y fuera de orden}
+\begin{itemize}
+\item \textbf{Duplicados (3 \%): }ROW\_NUMBER() OVER (PARTITION BY event\_id) = 1 sobre toda la landing zone. Un reintento del productor reutiliza el event\_id, así que es el mismo evento. Que la deduplicación sea global y no por lote es lo que permite atrapar un duplicado que llega minutos después. En la vista en vivo deduplica la PK de live\_event.
+\item \textbf{Tardíos (2 \%): }date\_key, el mes de la partición y la versión de la ruta salen de event\_ts, nunca de la hora de llegada ni del nombre del objeto en S3. Como cada refresco reconstruye todo, un evento tardío produce el mismo resultado que si hubiera llegado a tiempo (verificado en R8 contra el conteo por fecha del oráculo).
+\item \textbf{Fuera de orden (1 \%): }no cambian nada en la estrella, porque nada depende del orden de llegada: la agregación es conmutativa y el as-of join usa la fecha. Solo serían un problema con un estado que dependa del orden (por ejemplo "última categoría vista") o con ventanas cerradas por tiempo de llegada. Por eso la vista en vivo cuenta por event\_ts y no por llegada.
+\end{itemize}
+\subsection*{3.8 Costo y ciclo de vida}\addcontentsline{toc}{subsection}{3.8 Costo y ciclo de vida}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{Recurso} & \textbf{Existe} & \textbf{Por qué} \\ \hline
+\endhead
+EC2 t3.small + EBS 8 GB + Elastic IP & Siempre & Atiende a los clientes; la IP fija evita entregar una URL muerta \\ \hline
+Bucket S3 (landing, star, ref, athena-results) & Siempre & Almacenamiento barato; los resultados de Athena expiran a los 7 días \\ \hline
+Glue Data Catalog y workgroup de Athena & Siempre & Solo metadatos: no cobran estando quietos \\ \hline
+Stream de Kinesis (1 shard) & Solo mientras se prueba & Cobra por hora de existencia aunque no reciba nada: US\$ 10,95/mes si quedara 24$\times$7 \\ \hline
+Consultas de Athena (ETL) & Solo cuando hay eventos nuevos & El timer de 10 min no lanza nada si la landing zone no cambió \\ \hline
+\end{longtable}
+}
+\subsubsection*{Tabla de justificación de servicios}\addcontentsline{toc}{subsubsection}{Tabla de justificación de servicios}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|}
+\hline
+\textbf{Servicio} & \textbf{Alternativa considerada} & \textbf{Requisito} & \textbf{Pilares} \\ \hline
+\endhead
+Kinesis Data Streams, aprovisionado, 1 shard & On-demand (US\$ 0,04/h por stream + US\$ 0,08/GB $\approx$ US\$ 29/mes 24$\times$7); SQS (un solo consumidor, sin relectura) & R1--R4, R11 & COS, REN \\ \hline
+EC2 t3.small (API + consumidor + PostgreSQL) & Lambda como consumidor del stream; RDS & R1--R3, R12 & COS, EO \\ \hline
+Consumidor propio $\rightarrow$ S3 & Amazon Data Firehose & R4 & COS, REN, FIA \\ \hline
+Amazon S3 & EBS (no lo lee Athena) & R4, R5 & FIA, COS, SOS \\ \hline
+Athena CTAS como ETL & Lambda + DuckDB, Glue job, EMR & R5--R10 & COS, SOS, EO \\ \hline
+Glue Data Catalog & Crawler (cobra por DPU y adivina tipos) & R5 & EO, COS \\ \hline
+Workgroup con límite de 1 GB & Sin límite: una consulta mal escrita podría leer todo & R10 & COS, SEG \\ \hline
+IAM LabRole / LabInstanceProfile & Claves de acceso en el servidor & Todos & SEG \\ \hline
+\end{longtable}
+}
+\subsubsection*{Proyección de costos (cost\_projection.yaml)}\addcontentsline{toc}{subsubsection}{Proyección de costos (cost\_projection.yaml)}
+Supuestos: backend 24$\times$7; \textasciitilde{}2.000 búsquedas y \textasciitilde{}150 reservas diarias (\textasciitilde{}0,5 MB/día de eventos); el stream existe \textasciitilde{}80 h al mes (pruebas y demostraciones); \textasciitilde{}500 refrescos con datos nuevos al mes; \textasciitilde{}1.000 consultas de analistas. Precios on-demand de us-east-1.
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{Servicio} & \textbf{Detalle} & \textbf{USD/mes} \\ \hline
+\endhead
+EC2 & t3.small 24$\times$7: 730 h $\times$ 0,0208 & 15,18 \\ \hline
+EBS & gp3 de 8 GB & 0,64 \\ \hline
+VPC (IPv4 pública) & Elastic IP: 730 h $\times$ 0,005 & 3,65 \\ \hline
+Kinesis & 1 shard $\times$ 80 h $\times$ 0,015 + unidades PUT & 1,21 \\ \hline
+S3 & \textasciitilde{}0,3 GB + \textasciitilde{}5.000 PUT del consumidor & 0,05 \\ \hline
+Athena & \textasciitilde{}6.000 consultas $\times$ 10 MB mínimos $\approx$ 60 GB $\times$ US\$ 5/TB & 0,30 \\ \hline
+Glue Data Catalog & 9 tablas, muy por debajo del millón de objetos gratis & 0,00 \\ \hline
+\textbf{Total} &  & \textbf{21,03} \\ \hline
+\end{longtable}
+}
+Narrativa. El 90 \% del gasto es capacidad siempre encendida (EC2 e IP), no consumo. Todo el camino nuevo de este parcial (stream, landing, ETL y estrella) suma US\$ 1,56/mes porque solo existe o solo cobra cuando trabaja: el shard se crea y se borra por script, Athena no cobra estando quieta y el timer no consulta si no hay eventos nuevos. El error de costo más fácil de cometer sería dejar el shard 24$\times$7 (+US\$ 9,74) o usar modo on-demand (+US\$ 28). Con 10$\times$ más tráfico, 1 shard sigue sobrando (1.000 registros/s frente a \textasciitilde{}0,25/s en promedio) y Athena pasaría a \textasciitilde{}US\$ 0,50. Las palancas siguientes son las del parcial 2: Savings Plan o t4g.small ARM para la EC2. Pilares: COS, SOS (no hay cómputo ocioso en el camino analítico).
+
+\section*{4. Implementación y trazabilidad}\addcontentsline{toc}{section}{4. Implementación y trazabilidad}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{Req} & \textbf{Componente y archivo} & \textbf{Cómo se cumple} \\ \hline
+\endhead
+R1 & backend/app/main.py, publisher.py & Un evento por acción con new\_event(); PK session\_id / flight\_id; sin passenger\_name \\ \hline
+R2 & publisher.py & put\_nowait en la petición; hilo de fondo con PutRecords por lotes de 500; reintenta solo los registros rechazados \\ \hline
+R3 & consumer/consumer.py, main.py /analytics/live & live\_event por event\_ts; descarta eventos con más de 1 h \\ \hline
+R4 & consumer/consumer.py & Objeto gzip cada 60 s + checkpoint \\ \hline
+R5 & backend/app/star\_sql.py & CTAS con tipos explícitos (CAST \dots{} AS INTEGER, DATE, BOOLEAN), Parquet, partitioned\_by month \\ \hline
+R6 & star\_sql.py & Claves sustitutas con row\_number; miembro 0 para lo desconocido; dedupe por event\_id \\ \hline
+R7 & star\_sql.py & Medidas y atributos de la sección 3.4 \\ \hline
+R8 & star.py, star\_sql.py & Dedupe global, fecha por event\_ts, refresco serializado (22 s medidos) \\ \hline
+R9 & DIM\_ROUTE + as-of join en los hechos & LEAD() para valid\_to; join por rango de fechas \\ \hline
+R10 & infra/01\_bucket\_athena.sh & Partición por mes; workgroup con BytesScannedCutoffPerQuery = 1.000.000.000 \\ \hline
+R11 & infra/stream\_create.sh / stream\_delete.sh & PROVISIONED, 1 shard, 24 h, sin EFO \\ \hline
+R12 & cost\_projection.yaml & US\$ 21,03 con Kinesis, S3 y Athena listados \\ \hline
+\end{longtable}
+}
+Validación del ETL antes del harness. infra/validate\_star.py sube a la landing zone los 20.509 eventos sucios del seed 190 sin pasar por Kinesis, corre el mismo SQL que el backend y compara Q1--Q8 y la deduplicación con el oráculo del harness. Todo cuadró antes de la primera corrida completa.
+
+\section*{5. Ejecución del harness (sección 6)}\addcontentsline{toc}{section}{5. Ejecución del harness (sección 6)}
+Se copió config.yaml (seed 190, URL http://100.57.230.108:8000, stream airline-events, landing s3://airline-p3-922632865072/raw/events/, base airline\_star, workgroup airline-p3) y cost\_projection.yaml a la carpeta del harness, y se corrió pytest con las credenciales del Learner Lab en \textasciitilde{}/.aws/credentials.
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|}
+\hline
+\textbf{Req} & \textbf{Título} & \textbf{Estado} & \textbf{Puntos} \\ \hline
+\endhead
+R1 & Every API action emits one valid event & passed & 7/7 \\ \hline
+R2 & No event loss under burst, API stays fast & passed & 6/6 \\ \hline
+R3 & Live view fed by the stream (event time) & passed & 7/7 \\ \hline
+R4 & Events reach the S3 landing zone & passed & 4/4 \\ \hline
+R5 & Star schema tables per contract & passed & 7/7 \\ \hline
+R6 & Star integrity (keys, orphans, duplicates) & passed & 5/5 \\ \hline
+R7 & Business queries return the right numbers & passed & 11/11 \\ \hline
+R8 & Dirty events handled, refresh in time & passed & 6/6 \\ \hline
+R9 & Slowly changing dimension (type 2) & passed & 8/8 \\ \hline
+R10 & Partition pruning and scan limit & passed & 4/4 \\ \hline
+R11 & Minimal Kinesis stream & passed & 3/3 \\ \hline
+R12 & Cost projection & passed & 2/2 \\ \hline
+\textbf{Total} &  &  & \textbf{70/70} \\ \hline
+\end{longtable}
+}
+\subsubsection*{Evidencia registrada por el harness}\addcontentsline{toc}{subsubsection}{Evidencia registrada por el harness}
+\begin{itemize}
+\item \textbf{R1: }30 search events for 30 calls; 4 reservation events for 3 reservations + 1 cancel
+\item \textbf{R2: }200 searches, concurrency 50: p95=0.197s, status codes [200]
+\item \textbf{R2: }200 events in the stream for 200 requests
+\item \textbf{R3: }live deltas after 0.4s: searches 10/10, reservations 3/3, cancellations 1/1
+\item \textbf{R3: }live searches after replaying 17000 old events: 240
+\item \textbf{R4: }19912/19912 distinct replay events found in S3 after 51s
+\item \textbf{R7: }conversion (bookings / searches) per route matches the oracle
+\item \textbf{R8: }refresh state SUCCEEDED in 22s
+\item \textbf{R10: }one month scanned 3872 B vs 11206 B for all (0.35)
+\item \textbf{R11: }stream: \{'mode': 'PROVISIONED', 'open\_shards': 1, 'retention\_hours': 24, 'consumers': 0\}
+\item \textbf{R12: }declared 21.03 USD/month; limit 50.00
+\end{itemize}
+\subsubsection*{Hallazgos del despliegue}\addcontentsline{toc}{subsubsection}{Hallazgos del despliegue}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|}
+\hline
+\textbf{\#} & \textbf{Síntoma} & \textbf{Causa} & \textbf{Corrección} \\ \hline
+\endhead
+H-1 & CTAS rechazado: "external\_location \dots{} workgroup enforces a centralized output location" & El workgroup forzaba su configuración, y eso prohíbe external\_location & EnforceWorkGroupConfiguration = false; el límite de 1 GB por consulta se aplica igual \\ \hline
+H-2 & NOT\_SUPPORTED: Incorrect timestamp precision \dots{} column full\_date & sequence(date, date, INTERVAL '1' DAY) devuelve timestamps en Athena & Secuencia de enteros + date\_add('day', n, DATE '2023-01-01') \\ \hline
+H-3 & Primera corrida del harness: 23,5/70 con "Could not connect to the endpoint" & Se cayó la conexión a internet del PC desde el que corría el harness (no el sistema) & Se repitió la corrida \\ \hline
+H-4 & Segunda corrida: R1--R4, R11 y R12 pasan; la estrella falla con el error de H-2 & La EC2 seguía con el código anterior a la corrección (el SQL se validó desde el PC) & infra/04\_redeploy.sh por SSM; tercera corrida: 70/70 \\ \hline
+H-5 & Riesgo: el harness y los dos consumidores leen el mismo shard & Límite de 5 GetRecords/s por shard & Un solo consumidor para los dos caminos (sección 3.3), sondeo cada 1 s \\ \hline
+H-6 & Al redesplegar desde Windows, los scripts armaban nombres de recursos con un carácter extraño al final & El AWS CLI de Windows termina cada salida con un retorno de carro (CR); los scripts de infra/ están escritos para Linux & Un envoltorio del comando aws que elimina ese carácter; los scripts no cambiaron \\ \hline
+H-7 & La copia del harness usada en el redespliegue no arrancaba (ImportError de harness.report) & Al copiar el proyecto se excluyó por error harness/report.py & Se restauró desde el ZIP del docente y se verificó que el harness quedara idéntico; corrida final 70/70 \\ \hline
+\end{longtable}
+}
+\section*{6. Impacto de cambios (preparación para la sustentación)}\addcontentsline{toc}{section}{6. Impacto de cambios (preparación para la sustentación)}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|>{\raggedright\arraybackslash}p{0.215\linewidth}|}
+\hline
+\textbf{Si el docente pide\dots{}} & \textbf{Qué se modifica} & \textbf{Qué se vuelve a correr} & \textbf{Requisitos afectados} \\ \hline
+\endhead
+Añadir una medida (p. ej. descuento) a fact\_booking\_event & Campo nuevo en el evento (publisher/main) + columna en FACT\_BOOKING & Redeploy + refresh-star & R1 (contrato del evento), R5, R7 \\ \hline
+Añadir un atributo a dim\_route (p. ej. distancia) & Columna en routes\_ref + DIM\_ROUTE y la tabla ref\_routes & Subir la referencia + refresh-star & R5, R9 \\ \hline
+Contar también reservas en la vista en vivo por ruta & live\_event guarda route; GROUP BY en /analytics/live & Redeploy & R3 \\ \hline
+Que fact\_booking\_event también se particione por mes & partitioned\_by en el CTAS + columna month al final & refresh-star & R5, R10 \\ \hline
+Otra categoría de ruta con fecha nueva & Fila en route\_category\_history.csv & Subir CSV + refresh-star (el as-of join ya lo resuelve) & R9 \\ \hline
+Usar Firehose en vez del consumidor & Crear el delivery stream; el consumidor queda solo para la vista en vivo & Script nuevo & R4, R11 (lectores) \\ \hline
+\end{longtable}
+}
+\section*{7. Desviaciones y riesgos declarados}\addcontentsline{toc}{section}{7. Desviaciones y riesgos declarados}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|>{\raggedright\arraybackslash}p{0.298\linewidth}|}
+\hline
+\textbf{\#} & \textbf{Desviación} & \textbf{En producción} \\ \hline
+\endhead
+D-1 & Los eventos de reserva en memoria se pierden si el proceso muere antes de publicarlos & Outbox transaccional o CDC (sección 3.1) \\ \hline
+D-2 & Durante el refresco hay \textasciitilde{}2 s por tabla en que la tabla no existe & Vistas que apuntan a la versión, o Iceberg \\ \hline
+D-3 & PostgreSQL sin backups automáticos (heredado del parcial 2) & pg\_dump diario a S3 o RDS \\ \hline
+D-4 & HTTP sin TLS y endpoints /admin sin autenticación (los usa el harness) & ALB + ACM y autenticación \\ \hline
+D-5 & Rol LabRole compartido, sin mínimo privilegio & Rol propio: kinesis:PutRecords/GetRecords, s3 en 3 prefijos, athena y glue \\ \hline
+D-6 & GET /analytics/occupancy del parcial 2 no se desplegó en esta cuenta (su tabla route\_month\_metrics está en la cuenta del parcial 2) & Volver a cargar el histórico curado si se requiere \\ \hline
+\end{longtable}
+}
+\section*{8. Repositorio y reproducción}\addcontentsline{toc}{section}{8. Repositorio y reproducción}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Ruta} & \textbf{Contenido} \\ \hline
+\endhead
+backend/app/main.py & API: endpoints del parcial 2 + cancelación, vista en vivo y refresco \\ \hline
+backend/app/publisher.py & Publicación asíncrona a Kinesis con reintentos \\ \hline
+backend/app/star\_sql.py, star.py & SQL del ETL (CTAS) y orquestador del refresco \\ \hline
+backend/sql/schema.sql & Tablas de PostgreSQL \\ \hline
+consumer/consumer.py & Consumidor único: vista en vivo + landing zone \\ \hline
+infra/01\_bucket\_athena.sh & Bucket, referencia del seed, base de Glue y workgroup \\ \hline
+infra/stream\_create.sh / stream\_delete.sh & Crear y borrar el stream \\ \hline
+infra/03\_ec2.sh, 04\_redeploy.sh, ec2\_install.sh & EC2, servicios systemd y timer de 10 min \\ \hline
+infra/validate\_star.py & Validación del ETL contra el oráculo \\ \hline
+config.yaml, cost\_projection.yaml, report.md & Configuración del harness (sin credenciales), proyección y reporte \\ \hline
+\end{longtable}
+}
+Orden desde Git Bash: bash infra/01\_bucket\_athena.sh $\rightarrow$ bash infra/03\_ec2.sh $\rightarrow$ bash infra/stream\_create.sh $\rightarrow$ pytest en la carpeta del harness $\rightarrow$ bash infra/stream\_delete.sh al terminar.
+
+\section*{Anexo A. Bitácora de prompts}\addcontentsline{toc}{section}{Anexo A. Bitácora de prompts}
+Asistente: Claude (Opus 5.5) en Claude Code. Se usó para leer el enunciado y el código del harness, escribir el backend, el consumidor, el SQL del ETL y los scripts de AWS, diagnosticar fallos y redactar este documento. Cada entrada registra el prompt real, lo que produjo y lo que decidió o corrigió el equipo.
+
+\subsubsection*{P-01 \textperiodcentered{} Encuadre}\addcontentsline{toc}{subsubsection}{P-01 \textperiodcentered{} Encuadre}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Campo} & \textbf{Contenido} \\ \hline
+\endhead
+Prompt & "desarrolla estos dos documentos" (enunciado del parcial 3 y harness) \\ \hline
+Qué produjo & Lectura del enunciado, de los tests, del oráculo y de los umbrales; recuperación de las decisiones del parcial 2 (seed 190, EC2 con PostgreSQL local). \\ \hline
+Decisión o corrección del equipo & El equipo confirmó continuar sobre el diseño del parcial 2. \\ \hline
+\end{longtable}
+}
+\subsubsection*{P-02 \textperiodcentered{} Cuenta del laboratorio}\addcontentsline{toc}{subsubsection}{P-02 \textperiodcentered{} Cuenta del laboratorio}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Campo} & \textbf{Contenido} \\ \hline
+\endhead
+Prompt & "¿sobre cuál lo vas a hacer para ir prendiendo el lab?" / "¿cuál de esos cuatro?" \\ \hline
+Qué produjo & Criterio para elegir el Learner Lab por número de cuenta y presupuesto. \\ \hline
+Decisión o corrección del equipo & El desarrollo se hizo en la cuenta 339712820039; la versión que se entrega está desplegada en la cuenta 922632865072 (sección 5). Las credenciales se guardan solo en \textasciitilde{}/.aws/credentials, nunca en el repositorio ni en el chat. \\ \hline
+\end{longtable}
+}
+\subsubsection*{P-03 \textperiodcentered{} Diseño}\addcontentsline{toc}{subsubsection}{P-03 \textperiodcentered{} Diseño}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Campo} & \textbf{Contenido} \\ \hline
+\endhead
+Prompt & (decisiones discutidas a partir del análisis del harness) \\ \hline
+Qué produjo & Consumidor propio en vez de Firehose por el límite de 5 lecturas/s por shard; ETL con Athena CTAS; refresco serializado. \\ \hline
+Decisión o corrección del equipo & Completar: qué discutió, aceptó o cambió el equipo. \\ \hline
+\end{longtable}
+}
+\subsubsection*{P-04 \textperiodcentered{} Errores de Athena}\addcontentsline{toc}{subsubsection}{P-04 \textperiodcentered{} Errores de Athena}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Campo} & \textbf{Contenido} \\ \hline
+\endhead
+Prompt & (errores H-1 y H-2 en la validación del ETL) \\ \hline
+Qué produjo & Diagnóstico y corrección del workgroup y de la secuencia de fechas. \\ \hline
+Decisión o corrección del equipo & Completar. \\ \hline
+\end{longtable}
+}
+\subsubsection*{P-05 \textperiodcentered{} Documento}\addcontentsline{toc}{subsubsection}{P-05 \textperiodcentered{} Documento}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Campo} & \textbf{Contenido} \\ \hline
+\endhead
+Prompt & (generación de este documento) \\ \hline
+Qué produjo & Este documento y los diagramas. \\ \hline
+Decisión o corrección del equipo & Completar: qué revisó, cambió o rechazó el equipo al leer el borrador. \\ \hline
+\end{longtable}
+}
+\subsubsection*{P-06 \textperiodcentered{} Revisión de la solución}\addcontentsline{toc}{subsubsection}{P-06 \textperiodcentered{} Revisión de la solución}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Campo} & \textbf{Contenido} \\ \hline
+\endhead
+Prompt & "mira la solución que le dio mi compañero, dime si está bien hecho lo que hizo" \\ \hline
+Qué produjo & Revisión del código, de los scripts y del documento contra el enunciado. Se comparó la copia del harness con el ZIP del docente: idéntica, así que el 70/70 era válido. Riesgos señalados: el stream no existe entre sesiones y el refresco automático puede reconstruir las tablas durante la calificación. \\ \hline
+Decisión o corrección del equipo & El equipo decidió desplegar el sistema también en la cuenta del segundo integrante y entregar con ese despliegue. \\ \hline
+\end{longtable}
+}
+\subsubsection*{P-07 \textperiodcentered{} Despliegue en la segunda cuenta}\addcontentsline{toc}{subsubsection}{P-07 \textperiodcentered{} Despliegue en la segunda cuenta}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.463\linewidth}|>{\raggedright\arraybackslash}p{0.463\linewidth}|}
+\hline
+\textbf{Campo} & \textbf{Contenido} \\ \hline
+\endhead
+Prompt & "¿podemos montarlo en mi learners lab?" \\ \hline
+Qué produjo & Despliegue completo con los mismos scripts en la cuenta 922632865072 (bucket, Glue, workgroup, EC2 con Elastic IP 100.57.230.108 y stream) y corrida del harness: 70/70. Hallazgos H-6 y H-7. \\ \hline
+Decisión o corrección del equipo & Se borró el stream al terminar para no pagar el shard; se recrea con infra/stream\_create.sh antes de la calificación. \\ \hline
+\end{longtable}
+}
+\end{document}
