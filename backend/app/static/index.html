@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reservas de vuelos</title>
+<style>
+  :root { --bg:#f5f5f5; --card:#fff; --ink:#111; --muted:#666; --line:#ddd; --bad:#b00020; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  header { background:var(--ink); color:#fff; padding:14px 24px; display:flex; justify-content:space-between; align-items:center; }
+  header small { color:#bbb; }
+  main { max-width:1080px; margin:20px auto; padding:0 16px; display:grid; grid-template-columns:minmax(0,1fr) 320px; gap:16px; }
+  @media (max-width: 820px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:18px; margin-bottom:16px; }
+  h2 { font-size:15px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.04em; }
+  form.row { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+  label { display:flex; flex-direction:column; font-size:13px; color:var(--muted); gap:4px; }
+  input, select { font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:6px; }
+  input.iata { width:84px; text-transform:uppercase; }
+  button { font:inherit; padding:8px 14px; border:1px solid var(--ink); border-radius:6px; background:var(--ink); color:#fff; cursor:pointer; }
+  button.ghost { background:#fff; color:var(--ink); }
+  button:disabled { opacity:.5; cursor:default; }
+  .item { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-top:1px solid var(--line); }
+  .item:first-of-type { border-top:0; }
+  .muted { color:var(--muted); font-size:13px; }
+  .msg { margin-top:8px; font-size:14px; }
+  .bad { color:var(--bad); }
+  code { font-size:13px; background:#eee; padding:1px 6px; border-radius:4px; }
+  .kpis { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .kpi { border:1px solid var(--line); border-radius:6px; padding:10px; }
+  .kpi b { display:block; font-size:26px; line-height:1.1; font-variant-numeric:tabular-nums; }
+  .tag { font-size:12px; border:1px solid var(--ink); border-radius:10px; padding:0 8px; }
+  .tag.off { color:var(--muted); border-color:var(--line); text-decoration:line-through; }
+  ol.flow { margin:0; padding-left:18px; font-size:13px; color:var(--muted); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <strong>✈ Reservas · parcial 3</strong>
+  <small>sesión <code id="sid" style="background:#333;color:#fff"></code></small>
+</header>
+<main>
+  <div>
+    <section class="card">
+      <h2>Buscar vuelos</h2>
+      <form id="search" class="row">
+        <label>Origen <input id="origin" class="iata" maxlength="3" required placeholder="BAQ"></label>
+        <label>Destino <input id="destination" class="iata" maxlength="3" required placeholder="CUC"></label>
+        <label>Fecha <input id="date" type="date" required></label>
+        <button type="submit">Buscar</button>
+      </form>
+      <div id="search-msg" class="msg"></div>
+    </section>
+
+    <section class="card" id="results" hidden></section>
+
+    <section class="card" id="booking" hidden>
+      <h2>Reservar</h2>
+      <div id="booking-flight" class="muted"></div>
+      <form id="confirm" class="row" style="margin-top:10px">
+        <label>Pasajero <input id="passenger" required placeholder="Nombre completo"></label>
+        <label>Clase
+          <select id="fare-class"><option value="ECONOMY">Económica</option><option value="BUSINESS">Ejecutiva (×2,2)</option></select>
+        </label>
+        <button type="submit" id="confirm-btn">Confirmar reserva</button>
+        <button type="button" class="ghost" id="booking-close">Cerrar</button>
+      </form>
+      <div id="booking-msg" class="msg"></div>
+    </section>
+
+    <section class="card">
+      <h2>Mis reservas (esta sesión)</h2>
+      <div id="mine" class="muted">Todavía no hay reservas.</div>
+    </section>
+  </div>
+
+  <aside>
+    <section class="card">
+      <h2>En vivo · últimos <span id="win">5</span> min</h2>
+      <div class="kpis">
+        <div class="kpi"><span class="muted">Búsquedas</span><b id="k-s">–</b></div>
+        <div class="kpi"><span class="muted">Reservas</span><b id="k-r">–</b></div>
+        <div class="kpi"><span class="muted">Cancelaciones</span><b id="k-c">–</b></div>
+        <div class="kpi"><span class="muted">Conversión</span><b id="k-v">–</b></div>
+      </div>
+      <div class="muted" style="margin-top:8px">GET /analytics/live · cada 2 s · <span id="live-at"></span></div>
+    </section>
+
+    <section class="card">
+      <h2>Esquema estrella</h2>
+      <button id="refresh-btn">Reconstruir estrella</button>
+      <div id="star-msg" class="msg muted">POST /admin/refresh-star: el ETL lee la landing zone de S3 y reescribe las tablas con Athena.</div>
+    </section>
+
+    <section class="card">
+      <h2>Qué pasa con cada clic</h2>
+      <ol class="flow">
+        <li>La API responde y publica un evento en Kinesis.</li>
+        <li>El consumidor lo cuenta aquí en segundos (camino rápido).</li>
+        <li>En ~1 min lo escribe en S3 <code>raw/events/</code>.</li>
+        <li>Al reconstruir la estrella aparece en Athena.</li>
+      </ol>
+    </section>
+  </aside>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const money = (c) => "$ " + (c / 100).toLocaleString("es-CO");
+// Una sesión por pestaña: viaja en X-Session-Id y es la clave de partición de las búsquedas.
+let SID = sessionStorage.getItem("sid");
+if (!SID) { SID = "web-" + Math.random().toString(16).slice(2, 10); try { sessionStorage.setItem("sid", SID); } catch (_) {} }
+$("sid").textContent = SID;
+let selected = null;
+const mine = [];
+
+async function api(method, url, body) {
+  const r = await fetch(url, { method, headers: { "Content-Type": "application/json", "X-Session-Id": SID },
+                               body: body ? JSON.stringify(body) : undefined });
+  let data = null;
+  try { data = await r.json(); } catch (_) {}
+  return { status: r.status, data };
+}
+
+function el(tag, attrs = {}, ...kids) {
+  const n = document.createElement(tag);
+  Object.assign(n, attrs);
+  n.append(...kids);
+  return n;
+}
+
+function renderResults(flights) {
+  const box = $("results");
+  box.replaceChildren(el("h2", { textContent: `Resultados (${flights.length})` }));
+  box.hidden = false;
+  if (!flights.length) { box.append(el("div", { className: "muted", textContent: "No hay vuelos con sillas para esa búsqueda (igual quedó registrada como evento)." })); return; }
+  for (const f of flights) {
+    const btn = el("button", { textContent: "Reservar", onclick: () => openBooking(f) });
+    box.append(el("div", { className: "item" },
+      el("div", {}, el("strong", { textContent: `${f.route} · ${f.flight_date}` }),
+                    el("div", { className: "muted", textContent: `Vuelo ${f.flight_id} · ${f.seats_available} sillas` })),
+      el("div", {}, el("span", { textContent: money(f.price_cents) + "  " }), btn)));
+  }
+}
+
+function openBooking(f) {
+  selected = f;
+  $("booking").hidden = false;
+  $("booking-msg").textContent = "";
+  $("booking-flight").textContent = `Vuelo ${f.flight_id} · ${f.route} · ${f.flight_date}`;
+  $("passenger").focus();
+}
+$("booking-close").onclick = () => { $("booking").hidden = true; };
+
+function renderMine() {
+  const box = $("mine");
+  box.replaceChildren();
+  box.className = "";
+  for (const r of mine) {
+    const off = r.status === "CANCELLED";
+    const btn = el("button", { className: "ghost", textContent: "Cancelar", disabled: off, onclick: () => cancel(r) });
+    box.append(el("div", { className: "item" },
+      el("div", {}, el("code", { textContent: r.reservation_id }), " ",
+                    el("span", { className: "tag" + (off ? " off" : ""), textContent: off ? "CANCELADA" : "CONFIRMADA" }),
+                    el("div", { className: "muted", textContent: `${r.flight_id} · ${r.fare_class} · ${money(r.price_cents)}` })),
+      btn));
+  }
+}
+
+async function cancel(r) {
+  const res = await api("POST", `/reservations/${encodeURIComponent(r.reservation_id)}/cancel`);
+  if (res.status === 200 || res.status === 409) r.status = "CANCELLED";
+  renderMine();
+  pollLive();
+}
+
+$("search").onsubmit = async (e) => {
+  e.preventDefault();
+  $("search-msg").textContent = "";
+  const o = $("origin").value.trim().toUpperCase(), d = $("destination").value.trim().toUpperCase(), date = $("date").value;
+  const r = await api("GET", `/flights/search?origin=${encodeURIComponent(o)}&destination=${encodeURIComponent(d)}&date=${encodeURIComponent(date)}`);
+  if (r.status !== 200) { $("search-msg").className = "msg bad"; $("search-msg").textContent = "Revise origen, destino (3 letras) y fecha."; return; }
+  renderResults(r.data);
+  pollLive();
+};
+
+$("confirm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("confirm-btn").disabled = true;
+  const r = await api("POST", "/reservations", { flight_id: selected.flight_id, passenger_name: $("passenger").value.trim(),
+                                                 fare_class: $("fare-class").value });
+  $("confirm-btn").disabled = false;
+  if (r.status === 201) {
+    $("booking").hidden = true;
+    mine.unshift(r.data);
+    renderMine();
+    $("search").requestSubmit();
+  } else {
+    $("booking-msg").className = "msg bad";
+    $("booking-msg").textContent = r.status === 409 ? "Ese vuelo se quedó sin sillas." : "No se pudo completar la reserva.";
+  }
+};
+
+async function pollLive() {
+  try {
+    const r = await api("GET", "/analytics/live?window=5");
+    if (r.status !== 200) return;
+    const v = r.data;
+    $("win").textContent = v.window_minutes;
+    $("k-s").textContent = v.searches; $("k-r").textContent = v.reservations; $("k-c").textContent = v.cancellations;
+    $("k-v").textContent = (v.conversion * 100).toFixed(1) + " %";
+    $("live-at").textContent = new Date().toLocaleTimeString();
+  } catch (_) {}
+}
+pollLive();
+setInterval(pollLive, 2000);
+
+$("refresh-btn").onclick = async () => {
+  $("refresh-btn").disabled = true;
+  const t0 = Date.now();
+  await api("POST", "/admin/refresh-star");
+  $("star-msg").textContent = "RUNNING…";
+  const timer = setInterval(async () => {
+    const s = (await api("GET", "/admin/refresh-status")).data || {};
+    const secs = Math.round((Date.now() - t0) / 1000);
+    if (s.state === "RUNNING") { $("star-msg").textContent = `RUNNING… ${secs} s`; return; }
+    clearInterval(timer);
+    $("refresh-btn").disabled = false;
+    $("star-msg").replaceChildren(el("strong", { textContent: `${s.state} en ${secs} s` }),
+      ...(s.detail || "").split("; ").map((x) => el("div", { textContent: x })));
+  }, 2000);
+};
+
+const tomorrow = new Date(Date.now() + 86400000);
+$("date").value = tomorrow.toISOString().slice(0, 10);
+</script>
+</body>
+</html>

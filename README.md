@@ -17,7 +17,13 @@ Resultado del harness: **70/70** ([report.md](report.md)). Documento de entrega:
 
 ## Demo en vivo
 
-Guía paso a paso: [docs/GUIA-DEMO.md](docs/GUIA-DEMO.md). En resumen:
+Guía paso a paso: [docs/GUIA-DEMO.pdf](docs/GUIA-DEMO.pdf) (fuente LaTeX en docs/latex/GUIA-DEMO.tex).
+
+**Buscador web:** `http://<IP de la EC2>:8000/` permite buscar, reservar y cancelar, muestra los contadores de
+`/analytics/live` cada 2 s y tiene un botón para reconstruir la estrella. Los vuelos de muestra se crean con
+`python demo/demo.py vuelos`.
+
+Por terminal:
 
 ```bash
 python demo/demo.py preparar   # crea el stream y reinicia el consumidor

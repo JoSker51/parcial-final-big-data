@@ -4,6 +4,7 @@ Usa config.yaml y las credenciales del Learner Lab en ~/.aws/credentials. No nec
 
   python demo/demo.py preparar   crea el stream de Kinesis y reinicia el consumidor (hacer primero)
   python demo/demo.py estado     cuenta, EC2, stream y /health
+  python demo/demo.py vuelos     crea vuelos de muestra para el buscador web (http://<IP>:8000/)
   python demo/demo.py rapido     camino rápido: búsquedas, reserva, cancelación, eventos en Kinesis y /analytics/live
   python demo/demo.py s3         landing zone: el archivo que el consumidor escribió en S3
   python demo/demo.py estrella   camino analítico: refresh del ETL y consultas en Athena sobre la estrella
@@ -263,6 +264,23 @@ def estrella():
         athena(q.format(rid=rid))
 
 
+def vuelos():
+    """Vuelos de muestra para el buscador web: 4 rutas del seed, los próximos 7 días (repetirlo no duplica)."""
+    rutas = ["BAQ-CUC", "MDE-CUC", "CUC-CTG", "LET-PSO"]
+    hoy = dt.date.today()
+    titulo("Vuelos de muestra para el buscador")
+    nuevos = 0
+    for ruta in rutas:
+        for d in range(1, 8):
+            fecha = hoy + dt.timedelta(days=d)
+            fid = f"AV-{ruta.replace('-', '')}-{fecha:%m%d}"
+            code, _, _ = http("POST", "/admin/flights", {"flight_id": fid, "route": ruta, "flight_date": fecha.isoformat(),
+                                                         "capacity": 20, "price_cents": 180000 + 15000 * d})
+            nuevos += code == 201
+    print(f"{nuevos} vuelos nuevos. Rutas: {', '.join(rutas)}; fechas: {hoy + dt.timedelta(days=1)} a {hoy + dt.timedelta(days=7)}")
+    print("Buscador:", API + "/")
+
+
 def apagar():
     if stream_exists():
         kin.delete_stream(StreamName=STREAM, EnforceConsumerDeletion=True)
@@ -271,7 +289,7 @@ def apagar():
         print("el stream ya no existe")
 
 
-CMDS = {"preparar": preparar, "estado": estado, "rapido": rapido, "s3": s3, "estrella": estrella, "apagar": apagar}
+CMDS = {"preparar": preparar, "estado": estado, "vuelos": vuelos, "rapido": rapido, "s3": s3, "estrella": estrella, "apagar": apagar}
 
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in CMDS:

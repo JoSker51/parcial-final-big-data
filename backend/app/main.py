@@ -12,7 +12,7 @@ from typing import Literal, Optional
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import star
@@ -62,6 +62,12 @@ def reservation_out(r) -> dict:
 
 
 # ---------------------------------------------------------------------------------- endpoints
+@app.get("/", include_in_schema=False)
+def customer_page():
+    """Buscador web (heredado del parcial 2, con cancelación, vista en vivo y refresco de la estrella)."""
+    return FileResponse(os.path.join(os.path.dirname(__file__), "static", "index.html"))
+
+
 @app.get("/health")
 def health():
     with pool.connection() as c:

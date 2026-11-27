@@ -16,10 +16,37 @@ python demo/demo.py preparar
 
 Esto crea el stream de Kinesis (1 shard), borra el checkpoint del stream anterior y reinicia el consumidor. Al final debe mostrar `stream: airline-events ACTIVE` y `API /health: 200`.
 
+5. Crear vuelos de muestra para el buscador (4 rutas del seed, los próximos 7 días; repetirlo no duplica):
+
+```
+python demo/demo.py vuelos
+```
+
 > Durante la calificación conviene detener el refresco automático, para que no reconstruya la estrella mientras el harness consulta:
 > en la consola de EC2 → Connect → Session Manager: `sudo systemctl stop airline-star-refresh.timer` (al terminar: `start`).
 
-## 2. La demo, en orden
+## Demo con el buscador web (lo que pide el profesor)
+
+Abrir **http://100.57.230.108:8000/** en el navegador. Rutas con vuelos: BAQ-CUC, MDE-CUC, CUC-CTG, LET-PSO (fechas: mañana y los 6 días siguientes).
+
+| Paso | Dónde | Qué hacer | Qué se ve |
+|---|---|---|---|
+| 1 | Buscador | Buscar BAQ → CUC con la fecha de mañana, reservar y luego cancelar en "Mis reservas" | El panel **En vivo** sube en 1–2 s: búsquedas, reservas, cancelaciones y conversión (camino rápido, R3) |
+| 2 | Consola AWS → **Kinesis** → airline-events → **Data viewer** (shard 0, Trim horizon) | Ver los registros | Los eventos JSON de esos clics, sin nombre del pasajero (R1) |
+| 3 | Consola AWS → **S3** → airline-p3-922632865072 → **raw/events/** | Esperar ~1 min y ordenar por fecha | Un archivo `.json.gz` nuevo con los eventos (landing zone, R4) |
+| 4 | Buscador → **Reconstruir estrella** | Pulsar y esperar ~20 s | SUCCEEDED y el tiempo de cada tabla (ETL con Athena CTAS, R8) |
+| 5 | Consola AWS → **Athena** (workgroup airline-p3, base airline_star) | Ejecutar la consulta de abajo con el código de la reserva | La reserva en `fact_booking_event` (+precio al crear, −precio al cancelar) unida a fecha, ruta y clase |
+| 6 | Consola AWS → **S3** → **star/** | Abrir `fact_search/run=…/` | La estrella en Parquet, particionada por `month=` (R5, R10) |
+
+Consulta para el paso 5 (cambiar el código por el de "Mis reservas"):
+
+```
+SELECT f.event_type, d.full_date, d.weekday_name, r.route, r.route_category, fc.fare_class, f.bookings, f.cancellations, f.revenue_cents FROM fact_booking_event f JOIN dim_date d ON f.date_key = d.date_key JOIN dim_route r ON f.route_key = r.route_key JOIN dim_fare_class fc ON f.fare_class_key = fc.fare_class_key WHERE f.reservation_id = 'RXXXXXXXXXXXX';
+```
+
+En **Athena → Recent queries** se ven los `DROP TABLE` y `CREATE TABLE AS SELECT` que lanzó el botón: ese es el ETL.
+
+## 2. La demo por terminal (alternativa)
 
 | Paso | Comando | Qué se ve | Requisito | Qué decir |
 |---|---|---|---|---|
@@ -48,6 +75,7 @@ Tarda unos 3 minutos, inyecta unos 20 000 eventos en el stream y deja el resulta
 |---|---|---|
 | `ExpiredToken` o `InvalidClientTokenId` | Credenciales de una sesión anterior del lab | Volver a copiar las credenciales (paso 1.2) |
 | `/health` sin respuesta | EC2 detenida | Encenderla en la consola de EC2 y esperar 1–2 min |
+| El buscador no encuentra vuelos | No hay vuelos para esa ruta y fecha | `python demo/demo.py vuelos` y buscar una ruta y fecha de las que imprime |
 | `rapido` dice que primero hay que preparar | El stream no existe | `python demo/demo.py preparar` |
 | `/analytics/live` no sube | Consumidor con el checkpoint de un stream borrado | `python demo/demo.py preparar` (lo reinicia) |
 | `s3` no muestra los eventos nuevos | Aún no pasó el minuto de flush | Esperar 60 s y repetir |

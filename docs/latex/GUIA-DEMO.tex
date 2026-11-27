@@ -1,0 +1,94 @@
+\documentclass[11pt,letterpaper,landscape]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-noshorthands]{babel}
+\usepackage{lmodern}
+\usepackage[margin=1.8cm]{geometry}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.3}
+\pagestyle{plain}
+\begin{document}
+{\LARGE\bfseries Guía de la demo en vivo --- Parcial 3\par}
+\medskip
+Cómo mostrarle al profesor que el sistema funciona, paso a paso, sin ayuda externa.
+
+Todo se corre desde la carpeta del proyecto con el Python del venv (\texttt{C:\textbackslash{}Users\textbackslash{}santi\textbackslash{}venvs\textbackslash{}bigdata\textbackslash{}Scripts\textbackslash{}python.exe}, aquí abreviado \texttt{python}).
+
+\section*{1. Antes de entrar (10 minutos antes)}
+\begin{enumerate}
+\item Abrir el Learner Lab y pulsar \textbf{Start Lab}. Esperar a que el círculo esté en verde.
+\item En \textbf{AWS Details $\rightarrow$ Show}, copiar el bloque de credenciales y pegarlo en \texttt{C:\textbackslash{}Users\textbackslash{}santi\textbackslash{}.aws\textbackslash{}credentials}, reemplazando las anteriores, y guardar.
+\item En la consola de EC2, comprobar que \texttt{airline-p3-backend} está \textit{running}. Si está detenida, encenderla: la IP elástica 100.57.230.108 no cambia.
+\item Preparar el sistema:
+\begin{quote}\raggedright\ttfamily\small python demo/demo.py preparar\end{quote}
+\end{enumerate}
+Esto crea el stream de Kinesis (1 shard), borra el checkpoint del stream anterior y reinicia el consumidor. Al final debe mostrar \texttt{stream: airline-events ACTIVE} y \texttt{API /\allowbreak{}health: 200}.
+
+\begin{enumerate}
+\setcounter{enumi}{4}
+\item Crear vuelos de muestra para el buscador (4 rutas del seed, los próximos 7 días; repetirlo no duplica):
+\begin{quote}\raggedright\ttfamily\small python demo/demo.py vuelos\end{quote}
+\end{enumerate}
+\begin{quote}\small Durante la calificación conviene detener el refresco automático, para que no reconstruya la estrella mientras el harness consulta: en la consola de EC2 $\rightarrow$ Connect $\rightarrow$ Session Manager: \texttt{sudo systemctl stop airline-star-refresh.timer} (al terminar: \texttt{start}).\end{quote}
+\section*{Demo con el buscador web (lo que pide el profesor)}
+Abrir \textbf{http://100.57.230.108:8000/} en el navegador. Rutas con vuelos: BAQ-CUC, MDE-CUC, CUC-CTG, LET-PSO (fechas: mañana y los 6 días siguientes).
+
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.036\linewidth}|>{\raggedright\arraybackslash}p{0.271\linewidth}|>{\raggedright\arraybackslash}p{0.271\linewidth}|>{\raggedright\arraybackslash}p{0.271\linewidth}|}
+\hline
+\textbf{Paso} & \textbf{Dónde} & \textbf{Qué hacer} & \textbf{Qué se ve} \\ \hline
+\endhead
+1 & Buscador & Buscar BAQ $\rightarrow$ CUC con la fecha de mañana, reservar y luego cancelar en "Mis reservas" & El panel \textbf{En vivo} sube en 1--2 s: búsquedas, reservas, cancelaciones y conversión (camino rápido, R3) \\ \hline
+2 & Consola AWS $\rightarrow$ \textbf{Kinesis} $\rightarrow$ airline-events $\rightarrow$ \textbf{Data viewer} (shard 0, Trim horizon) & Ver los registros & Los eventos JSON de esos clics, sin nombre del pasajero (R1) \\ \hline
+3 & Consola AWS $\rightarrow$ \textbf{S3} $\rightarrow$ airline-p3-922632865072 $\rightarrow$ \textbf{raw/events/} & Esperar \textasciitilde{}1 min y ordenar por fecha & Un archivo \texttt{.json.gz} nuevo con los eventos (landing zone, R4) \\ \hline
+4 & Buscador $\rightarrow$ \textbf{Reconstruir estrella} & Pulsar y esperar \textasciitilde{}20 s & SUCCEEDED y el tiempo de cada tabla (ETL con Athena CTAS, R8) \\ \hline
+5 & Consola AWS $\rightarrow$ \textbf{Athena} (workgroup airline-p3, base airline\_star) & Ejecutar la consulta de abajo con el código de la reserva & La reserva en \texttt{fact\_booking\_event} (+precio al crear, $-$precio al cancelar) unida a fecha, ruta y clase \\ \hline
+6 & Consola AWS $\rightarrow$ \textbf{S3} $\rightarrow$ \textbf{star/} & Abrir \texttt{fact\_search/\allowbreak{}run=\dots{}/\allowbreak{}} & La estrella en Parquet, particionada por \texttt{month=} (R5, R10) \\ \hline
+\end{longtable}
+}
+Consulta para el paso 5 (cambiar el código por el de "Mis reservas"):
+
+\begin{quote}\raggedright\ttfamily\small SELECT f.event\_type, d.full\_date, d.weekday\_name, r.route, r.route\_category, fc.fare\_class, f.bookings, f.cancellations, f.revenue\_cents FROM fact\_booking\_event f JOIN dim\_date d ON f.date\_key = d.date\_key JOIN dim\_route r ON f.route\_key = r.route\_key JOIN dim\_fare\_class fc ON f.fare\_class\_key = fc.fare\_class\_key WHERE f.reservation\_id = 'RXXXXXXXXXXXX';\end{quote}
+En \textbf{Athena $\rightarrow$ Recent queries} se ven los \texttt{DROP TABLE} y \texttt{CREATE TABLE AS SELECT} que lanzó el botón: ese es el ETL.
+
+\section*{2. La demo por terminal (alternativa)}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.031\linewidth}|>{\raggedright\arraybackslash}p{0.236\linewidth}|>{\raggedright\arraybackslash}p{0.236\linewidth}|>{\raggedright\arraybackslash}p{0.075\linewidth}|>{\raggedright\arraybackslash}p{0.236\linewidth}|}
+\hline
+\textbf{Paso} & \textbf{Comando} & \textbf{Qué se ve} & \textbf{Requisito} & \textbf{Qué decir} \\ \hline
+\endhead
+1 & \texttt{python demo/\allowbreak{}demo.py estado} & Cuenta, EC2, stream activo, /health & --- & "Este es el despliegue en mi cuenta del Learner Lab." \\ \hline
+2 & \texttt{python demo/\allowbreak{}demo.py rapido} & 4 búsquedas en \textasciitilde{}0,2 s, reserva BUSINESS, cancelación, segundo cancel = 409, \texttt{/\allowbreak{}analytics/\allowbreak{}live} sube en 1--2 s, los 6 eventos en Kinesis & R1, R2, R3 & "La API publica el evento sin esperar a Kinesis; el consumidor lo pone en PostgreSQL y la vista en vivo lo cuenta por la hora del evento. Las búsquedas usan session\_id como clave; las reservas, flight\_id. Ningún evento lleva el nombre del pasajero." \\ \hline
+3 & esperar \textasciitilde{}1 minuto, luego \texttt{python demo/\allowbreak{}demo.py s3} & El archivo JSON-gzip que escribió el consumidor con esos eventos & R4 & "El mismo consumidor guarda los eventos crudos en la landing zone cada 60 s; el requisito pide menos de 5 min." \\ \hline
+4 & \texttt{python demo/\allowbreak{}demo.py estrella} & El ETL termina en \textasciitilde{}20 s; la reserva demo aparece en \texttt{fact\_booking\_event} (+precio al crear, $-$precio al cancelar) unida a las 3 dimensiones; festivos; SCD2; ingresos por mes y categoría; poda de particiones & R5--R10 & "El ETL lee la landing zone, deduplica por event\_id, usa la fecha del evento y asigna la versión de la ruta vigente ese día. La estrella es Parquet y la tabla de búsquedas está particionada por mes, por eso Athena escanea pocos KB." \\ \hline
+5 & (opcional) navegador en \url{http://100.57.230.108:8000/docs} & Swagger: probar cualquier endpoint a mano & --- & Útil si el profesor pide una búsqueda o una reserva concreta. \\ \hline
+6 & Correr el harness (sección 3) & 70/70 & R1--R12 & --- \\ \hline
+7 & \texttt{python demo/\allowbreak{}demo.py apagar} & Stream borrado & R11 & "El stream cobra por hora; solo existe mientras se prueba." \\ \hline
+\end{longtable}
+}
+Si el profesor quiere ver la consola de AWS: \textbf{Kinesis $\rightarrow$ Data streams $\rightarrow$ airline-events $\rightarrow$ Monitoring} (gráficas de registros entrantes), \textbf{S3 $\rightarrow$ airline-p3-922632865072 $\rightarrow$ raw/events/} (landing zone) y \textbf{star/} (Parquet), \textbf{Athena $\rightarrow$ workgroup airline-p3 $\rightarrow$ base airline\_star} (las mismas consultas).
+
+\section*{3. Correr el harness}
+\begin{quote}\raggedright\ttfamily\small cd harness/parcial3-harness-estudiantes\\ python -m pytest -q\end{quote}
+Tarda unos 3 minutos, inyecta unos 20 000 eventos en el stream y deja el resultado en \texttt{report.md}. El profesor usa el mismo harness con otros datos.
+
+\section*{4. Si algo falla}
+{\small
+\begin{longtable}{|>{\raggedright\arraybackslash}p{0.251\linewidth}|>{\raggedright\arraybackslash}p{0.291\linewidth}|>{\raggedright\arraybackslash}p{0.343\linewidth}|}
+\hline
+\textbf{Síntoma} & \textbf{Causa} & \textbf{Arreglo} \\ \hline
+\endhead
+\texttt{ExpiredToken} o \texttt{InvalidClientTokenId} & Credenciales de una sesión anterior del lab & Volver a copiar las credenciales (paso 1.2) \\ \hline
+\texttt{/\allowbreak{}health} sin respuesta & EC2 detenida & Encenderla en la consola de EC2 y esperar 1--2 min \\ \hline
+El buscador no encuentra vuelos & No hay vuelos para esa ruta y fecha & \texttt{python demo/\allowbreak{}demo.py vuelos} y buscar una ruta y fecha de las que imprime \\ \hline
+\texttt{rapido} dice que primero hay que preparar & El stream no existe & \texttt{python demo/\allowbreak{}demo.py preparar} \\ \hline
+\texttt{/\allowbreak{}analytics/\allowbreak{}live} no sube & Consumidor con el checkpoint de un stream borrado & \texttt{python demo/\allowbreak{}demo.py preparar} (lo reinicia) \\ \hline
+\texttt{s3} no muestra los eventos nuevos & Aún no pasó el minuto de flush & Esperar 60 s y repetir \\ \hline
+La reserva sale con ruta \texttt{UNKNOWN} & Se usó una ruta que no está en \texttt{ref/\allowbreak{}routes\_ref.csv} & Normal: es el miembro "desconocido" de la dimensión; la demo usa BAQ-CUC, que sí está \\ \hline
+\end{longtable}
+}
+\end{document}
