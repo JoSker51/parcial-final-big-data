@@ -113,7 +113,8 @@ for line, size in (("Sistema de reservas de aerolínea", 15),
 doc.add_paragraph()
 for line in ("Integrantes: Luis Alejandro Caro Díaz · José Santiago Gonzales Enriquez",
              "Docente: Camilo Enrique Rodríguez Torres",
-             "Seed del equipo: 190 · AWS Academy Learner Lab (cuenta 922632865072), región us-east-1"):
+             "Seed del equipo: 190 · AWS Academy Learner Lab (cuenta 922632865072), región us-east-1",
+             "Repositorio: https://github.com/JoSker51/parcial-final-big-data"):
     p = doc.add_paragraph(line)
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
@@ -456,6 +457,7 @@ table(["#", "Desviación", "En producción"], [
 
 # ======================================================================================= 8
 H("8. Repositorio y reproducción")
+P("https://github.com/JoSker51/parcial-final-big-data (rama main): código, scripts, config.yaml, cost_projection.yaml, report.md y este documento en Word, PDF y LaTeX.", bold_lead="Repositorio en GitHub:")
 table(["Ruta", "Contenido"], [
     ["backend/app/main.py", "API: endpoints del parcial 2 + cancelación, vista en vivo y refresco"],
     ["backend/app/publisher.py", "Publicación asíncrona a Kinesis con reintentos"],

@@ -5,6 +5,7 @@ tablas -> longtable con los anchos relativos del Word, imágenes -> \\includegra
 Uso: python docs/latex/docx2tex.py   (luego: pdflatex dos veces)
 """
 import pathlib
+import re
 
 import docx
 from docx.table import Table
@@ -40,7 +41,8 @@ def runs_tex(p: Paragraph) -> str:
         if r.italic:
             t = r"\textit{" + t + "}"
         out.append(t)
-    return "".join(out).replace("**", "")
+    text = "".join(out).replace("**", "")
+    return re.sub(r"(https://[^\s,;)]+)", lambda m: r"\url{" + m.group(1) + "}", text)
 
 
 def image_of(p: Paragraph, n: int):
