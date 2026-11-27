@@ -10,3 +10,4 @@ __pycache__/
 docs/latex/preview/
 .aws/
 *.pem
+demo/.ultima_demo.json

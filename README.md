@@ -15,6 +15,18 @@ Resultado del harness: **70/70** ([report.md](report.md)). Documento de entrega:
 - **Analítico (minutos):** el mismo consumidor escribe los eventos crudos en S3 (landing zone). Un ETL con Athena CTAS
   deduplica, asigna la fecha del evento y la versión SCD2 de la ruta, y reconstruye el esquema estrella en Parquet.
 
+## Demo en vivo
+
+Guía paso a paso: [docs/GUIA-DEMO.md](docs/GUIA-DEMO.md). En resumen:
+
+```bash
+python demo/demo.py preparar   # crea el stream y reinicia el consumidor
+python demo/demo.py rapido     # búsquedas, reserva, cancelación, eventos en Kinesis, /analytics/live
+python demo/demo.py s3         # (1 min después) los eventos en la landing zone
+python demo/demo.py estrella   # refresh del ETL y consultas en Athena sobre la estrella
+python demo/demo.py apagar     # borra el stream
+```
+
 ## Estructura
 
 | Ruta | Contenido |
